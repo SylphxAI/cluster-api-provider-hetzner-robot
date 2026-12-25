@@ -6,6 +6,7 @@ on:
     tags: ["v*"]
 jobs:
   build:
+    timeout-minutes: 30
     # GitHub's free standard hosted runner: this repository is public
     # (owner#750, zero metered GitHub spend), so it costs nothing and keeps
     # outside code off Sylphx hosts.
