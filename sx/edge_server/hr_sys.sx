@@ -1,0 +1,215 @@
+// hr_sys.sx — 16 MiB mmap arena, byte/writer ops, env/cmdline, TCP & signalfd4
+// built directly over external stdlib/sys/linux_syscall.sx (zero copied stdlib).
+
+const HR_NEG1: u64 = 18446744073709551615;
+const HR_AT_FDCWD: u64 = 18446744073709551516;
+const HR_O_CLOEXEC: u64 = 524288;
+const HR_AF_INET: u64 = 2;
+const HR_SOCK_STREAM: u64 = 1;
+const HR_SOCK_CLOEXEC: u64 = 524288;
+const HR_SOL_SOCKET: u64 = 1;
+const HR_SO_REUSEADDR: u64 = 2;
+const HR_IPPROTO_TCP: u64 = 6;
+const HR_TCP_NODELAY: u64 = 1;
+const HR_SFD_NONBLOCK: u64 = 2048;
+const HR_SFD_CLOEXEC: u64 = 524288;
+const HR_SIG_BLOCK: u64 = 0;
+const HR_SIGTERM: u64 = 15;
+const HR_SIGINT: u64 = 2;
+const HR_SIGPIPE: u64 = 13;
+const HR_NR_POLL: u64 = 7;
+const HR_POLLIN: u64 = 1;
+
+const HR_ARENA_SZ: u64 = 16777216;
+const HR_ENV_OFF: u64 = 65536;
+const HR_CMD_OFF: u64 = 131072;
+const HR_REQ_OFF: u64 = 262144;
+const HR_REQ_CAP: u64 = 524288;
+const HR_HDR_OFF: u64 = 786432;
+const HR_HDR_CAP: u64 = 262144;
+const HR_BODY_OFF: u64 = 1048576;
+const HR_BODY_CAP: u64 = 524288;
+const HR_RL_OFF: u64 = 1572864;
+const HR_RL_CAP: u64 = 1024;
+
+const HRS_ENV_LEN: u64 = 0;
+const HRS_CMD_LEN: u64 = 8;
+const HRS_PORT: u64 = 16;
+const HRS_INT_PORT: u64 = 24;
+const HRS_READY: u64 = 32;
+const HRS_PEER_IP: u64 = 40;
+const HRS_M_AUTH_OK: u64 = 128;
+const HRS_M_UNAUTH: u64 = 136;
+const HRS_M_RL: u64 = 144;
+const HRS_M_BAD: u64 = 152;
+const HRS_SCRATCH: u64 = 4096;
+
+fn hr_ld_u8(addr: u64) -> u64 { (sx_mem_load_u32(addr & (0 - 4)) >> ((addr & 3) * 8)) & 255 }
+fn hr_st_u8(addr: u64, val: u64) {
+    let al = addr & (0 - 4); let sh = (addr & 3) * 8;
+    let cur = sx_mem_load_u32(al); let mask = 255 << sh;
+    let _ = sx_mem_store_u32(al, (cur & (4294967295 ^ mask)) | ((val & 255) << sh));
+}
+fn hr_ld_u16_le(addr: u64) -> u64 { hr_ld_u8(addr) | (hr_ld_u8(addr + 1) << 8) }
+fn hr_st_u16_le(addr: u64, v: u64) { hr_st_u8(addr, v & 255); hr_st_u8(addr + 1, (v >> 8) & 255); }
+fn hr_copy_s(dst: u64, s: &[u8]) -> u64 { let n = s.len(); let mut i: u64 = 0; while i < n { hr_st_u8(dst + i, s[i] as u64); i = i + 1; } n }
+fn hr_lo(b: u64) -> u64 { if b >= 65 && b <= 90 { b + 32 } else { b } }
+fn hr_is_ws(b: u64) -> u64 { if b == 32 || b == 9 || b == 13 || b == 10 { 1 } else { 0 } }
+fn hr_eq_s(a: u64, al: u64, s: &[u8]) -> u64 {
+    if al != s.len() { return 0; } let mut i: u64 = 0; while i < al { if hr_ld_u8(a + i) != (s[i] as u64) { return 0; } i = i + 1; } 1
+}
+fn hr_eq_ci_s(a: u64, al: u64, s: &[u8]) -> u64 {
+    if al != s.len() { return 0; } let mut i: u64 = 0; while i < al { if hr_lo(hr_ld_u8(a + i)) != hr_lo(s[i] as u64) { return 0; } i = i + 1; } 1
+}
+fn hr_starts_s(a: u64, al: u64, s: &[u8]) -> u64 {
+    let sl = s.len(); if al < sl { return 0; } let mut i: u64 = 0; while i < sl { if hr_ld_u8(a + i) != (s[i] as u64) { return 0; } i = i + 1; } 1
+}
+fn hr_starts_ci_s(a: u64, al: u64, s: &[u8]) -> u64 {
+    let sl = s.len(); if al < sl { return 0; } let mut i: u64 = 0; while i < sl { if hr_lo(hr_ld_u8(a + i)) != hr_lo(s[i] as u64) { return 0; } i = i + 1; } 1
+}
+fn hr_find_b(p: u64, n: u64, ch: u64) -> u64 { let mut i: u64 = 0; while i < n { if hr_ld_u8(p + i) == ch { return i; } i = i + 1; } HR_NEG1 }
+fn hr_contains_ci_s(p: u64, n: u64, sub: &[u8]) -> u64 {
+    let sl = sub.len(); if sl == 0 || n < sl { return 0; } let mut i: u64 = 0;
+    while i + sl <= n { if hr_eq_ci_s(p + i, sl, sub) == 1 { return 1; } i = i + 1; } 0
+}
+fn hr_trim(ptr: u64, len: u64, op: u64, ol: u64) {
+    let mut s: u64 = 0; let mut e = len;
+    while s < e && hr_is_ws(hr_ld_u8(ptr + s)) == 1 { s = s + 1; }
+    while e > s && hr_is_ws(hr_ld_u8(ptr + e - 1)) == 1 { e = e - 1; }
+    let _ = sx_mem_store_u64(op, ptr + s); let _ = sx_mem_store_u64(ol, e - s);
+}
+fn hr_parse_u64(p: u64, n: u64, out: u64) -> u64 {
+    if n == 0 { return 0; } let mut v: u64 = 0; let mut i: u64 = 0;
+    while i < n { let b = hr_ld_u8(p + i); if b < 48 || b > 57 || v > 1844674407370955161 { return 0; } v = v * 10 + (b - 48); i = i + 1; }
+    let _ = sx_mem_store_u64(out, v); 1
+}
+
+fn hw_init(w: u64, p: u64, cap: u64) { let _ = sx_mem_store_u64(w, p); let _ = sx_mem_store_u64(w + 8, 0); let _ = sx_mem_store_u64(w + 16, cap); }
+fn hw_len(w: u64) -> u64 { sx_mem_load_u64(w + 8) }
+fn hw_ptr(w: u64) -> u64 { sx_mem_load_u64(w) }
+fn hw_b(w: u64, b: u64) { let n = sx_mem_load_u64(w + 8); if n < sx_mem_load_u64(w + 16) { hr_st_u8(sx_mem_load_u64(w) + n, b); let _ = sx_mem_store_u64(w + 8, n + 1); } }
+fn hw_s(w: u64, s: &[u8]) {
+    let sl = s.len(); let n = sx_mem_load_u64(w + 8); let cap = sx_mem_load_u64(w + 16);
+    let take = if n + sl <= cap { sl } else { if n < cap { cap - n } else { 0 } };
+    let dst = sx_mem_load_u64(w) + n; let mut i: u64 = 0; while i < take { hr_st_u8(dst + i, s[i] as u64); i = i + 1; }
+    if take > 0 { let _ = sx_mem_store_u64(w + 8, n + take); }
+}
+fn hw_u64(w: u64, val: u64) {
+    if val == 0 { hw_b(w, 48); return; }
+    let mut lo: u64 = 0; let mut hi: u64 = 0; let mut t = val; let mut c: u64 = 0;
+    while t > 0 { let d = (t % 10) + 48; if c < 8 { lo = lo | (d << (c * 8)); } else { hi = hi | (d << ((c - 8) * 8)); } t = t / 10; c = c + 1; }
+    let mut i = c; while i > 0 { i = i - 1; hw_b(w, if i < 8 { (lo >> (i * 8)) & 255 } else { (hi >> ((i - 8) * 8)) & 255 }); }
+}
+
+fn hr_arena_init() -> u64 { let p = sys_mmap(0, HR_ARENA_SZ, 3, 34, HR_NEG1, 0); if sys_is_err(p) { 0 } else { p } }
+fn hr_write_all(fd: u64, p: u64, n: u64) -> u64 {
+    let mut off: u64 = 0;
+    while off < n {
+        let rc = sys_write(fd, p + off, n - off);
+        if sys_is_err(rc) { if sys_errno(rc) != SYS_EINTR { return 0; } } else if rc == 0 { return 0; } else { off = off + rc; }
+    } 1
+}
+fn hr_read_file_s(ar: u64, path: &[u8], dst: u64, cap: u64) -> u64 {
+    let pb = ar + HRS_SCRATCH + 2048; let pn = hr_copy_s(pb, path); hr_st_u8(pb + pn, 0);
+    let fd = sx_syscall6(SYS_NR_OPENAT, HR_AT_FDCWD, pb, HR_O_CLOEXEC, 0, 0, 0); if sys_is_err(fd) { return 0; }
+    let mut tot: u64 = 0; let mut done: u64 = 0;
+    while done == 0 && tot < cap {
+        let rc = sys_read(fd, dst + tot, cap - tot);
+        if sys_is_err(rc) || rc == 0 { done = 1; } else { tot = tot + rc; }
+    }
+    let _ = sys_close(fd); tot
+}
+fn hr_load_proc(ar: u64) {
+    let _ = sx_mem_store_u64(ar + HRS_ENV_LEN, hr_read_file_s(ar, "/proc/self/environ".as_bytes(), ar + HR_ENV_OFF, 65535));
+    let _ = sx_mem_store_u64(ar + HRS_CMD_LEN, hr_read_file_s(ar, "/proc/self/cmdline".as_bytes(), ar + HR_CMD_OFF, 32767));
+}
+fn hr_getenv(ar: u64, key: &[u8], out_len: u64) -> u64 {
+    let base = ar + HR_ENV_OFF; let tot = sx_mem_load_u64(ar + HRS_ENV_LEN); let kl = key.len(); let mut pos: u64 = 0;
+    while pos < tot {
+        let nz = hr_find_b(base + pos, tot - pos, 0); let ll = if nz == HR_NEG1 { tot - pos } else { nz };
+        if ll > kl && hr_starts_s(base + pos, ll, key) == 1 && hr_ld_u8(base + pos + kl) == 61 {
+            let _ = sx_mem_store_u64(out_len, ll - kl - 1); return base + pos + kl + 1;
+        }
+        pos = pos + ll + 1;
+    } 0
+}
+fn hr_has_arg(ar: u64, arg: &[u8]) -> u64 {
+    let base = ar + HR_CMD_OFF; let tot = sx_mem_load_u64(ar + HRS_CMD_LEN); let mut pos: u64 = 0;
+    while pos < tot {
+        let nz = hr_find_b(base + pos, tot - pos, 0); let ll = if nz == HR_NEG1 { tot - pos } else { nz };
+        if pos > 0 && hr_eq_s(base + pos, ll, arg) == 1 { return 1; }
+        pos = pos + ll + 1;
+    } 0
+}
+fn hr_now_sec(ar: u64) -> u64 { let ts = ar + HRS_SCRATCH + 2560; let _ = sys_clock_gettime(1, ts); sx_mem_load_u64(ts) }
+fn hr_pack_sa(sa: u64, ip_be: u64, port: u64) {
+    let _ = sx_mem_store_u64(sa, 0); let _ = sx_mem_store_u64(sa + 8, 0); hr_st_u16_le(sa, HR_AF_INET);
+    hr_st_u8(sa + 2, (port >> 8) & 255); hr_st_u8(sa + 3, port & 255);
+    hr_st_u8(sa + 4, (ip_be >> 24) & 255); hr_st_u8(sa + 5, (ip_be >> 16) & 255);
+    hr_st_u8(sa + 6, (ip_be >> 8) & 255); hr_st_u8(sa + 7, ip_be & 255);
+}
+fn hr_tcp_listen(ar: u64, ip_be: u64, port: u64) -> u64 {
+    let fd = sys_socket(HR_AF_INET, HR_SOCK_STREAM | HR_SOCK_CLOEXEC, 0); if sys_is_err(fd) { return HR_NEG1; }
+    let one = ar + HRS_SCRATCH + 2600; let _ = sx_mem_store_u32(one, 1);
+    let _ = sx_syscall6(SYS_NR_SETSOCKOPT, fd, HR_SOL_SOCKET, HR_SO_REUSEADDR, one, 4, 0);
+    let sa = ar + HRS_SCRATCH + 2608; hr_pack_sa(sa, ip_be, port);
+    if sys_is_err(sys_bind(fd, sa, 16)) || sys_is_err(sys_listen(fd, 256)) { let _ = sys_close(fd); return HR_NEG1; }
+    fd
+}
+fn hr_accept(ar: u64, lfd: u64, peer_ip: u64) -> u64 {
+    let sa = ar + HRS_SCRATCH + 2640; let sl = ar + HRS_SCRATCH + 2664;
+    let _ = sx_mem_store_u32(sl, 16); let _ = sx_mem_store_u64(sa, 0); let _ = sx_mem_store_u64(sa + 8, 0);
+    let cfd = sys_accept4(lfd, sa, sl, HR_SOCK_CLOEXEC); if sys_is_err(cfd) { return HR_NEG1; }
+    let one = ar + HRS_SCRATCH + 2600; let _ = sx_mem_store_u32(one, 1);
+    let _ = sx_syscall6(SYS_NR_SETSOCKOPT, cfd, HR_IPPROTO_TCP, HR_TCP_NODELAY, one, 4, 0);
+    let _ = sx_mem_store_u64(peer_ip, (hr_ld_u8(sa + 4) << 24) | (hr_ld_u8(sa + 5) << 16) | (hr_ld_u8(sa + 6) << 8) | hr_ld_u8(sa + 7));
+    cfd
+}
+fn hr_setup_signals(ar: u64) -> u64 {
+    let m = ar + HRS_SCRATCH + 2700; let _ = sx_mem_store_u64(m, (1 << (HR_SIGTERM - 1)) | (1 << (HR_SIGINT - 1)) | (1 << (HR_SIGPIPE - 1)));
+    let _ = sys_rt_sigprocmask(HR_SIG_BLOCK, m, 0, 8);
+    let _ = sx_mem_store_u64(m, (1 << (HR_SIGTERM - 1)) | (1 << (HR_SIGINT - 1)));
+    let sfd = sys_signalfd4(HR_NEG1, m, 8, HR_SFD_NONBLOCK | HR_SFD_CLOEXEC); if sys_is_err(sfd) { HR_NEG1 } else { sfd }
+}
+fn hr_poll_fd(ar: u64, fd: u64, ms: u64) -> u64 {
+    let pf = ar + HRS_SCRATCH + 2720; let _ = sx_mem_store_u32(pf, fd & 4294967295); let _ = sx_mem_store_u32(pf + 4, HR_POLLIN);
+    let rc = sx_syscall6(HR_NR_POLL, pf, 1, ms, 0, 0, 0);
+    if sys_is_err(rc) || rc == 0 { 0 } else if (hr_ld_u16_le(pf + 6) & 25) != 0 { 1 } else { 0 }
+}
+fn hr_poll_2(ar: u64, lfd: u64, mfd: u64, sfd: u64, ms: u64) -> u64 {
+    let pf = ar + HRS_SCRATCH + 2752; let mut cnt: u64 = 0;
+    let _ = sx_mem_store_u32(pf, lfd & 4294967295); let _ = sx_mem_store_u32(pf + 4, HR_POLLIN); cnt = cnt + 1;
+    let mi = if mfd != HR_NEG1 { let _ = sx_mem_store_u32(pf + cnt * 8, mfd & 4294967295); let _ = sx_mem_store_u32(pf + cnt * 8 + 4, HR_POLLIN); let r = cnt; cnt = cnt + 1; r } else { HR_NEG1 };
+    let si = if sfd != HR_NEG1 { let _ = sx_mem_store_u32(pf + cnt * 8, sfd & 4294967295); let _ = sx_mem_store_u32(pf + cnt * 8 + 4, HR_POLLIN); let r = cnt; cnt = cnt + 1; r } else { HR_NEG1 };
+    let rc = sx_syscall6(HR_NR_POLL, pf, cnt, ms, 0, 0, 0); if sys_is_err(rc) || rc == 0 { return 0; }
+    if si != HR_NEG1 && (hr_ld_u16_le(pf + si * 8 + 6) & HR_POLLIN) != 0 { return 3; }
+    if (hr_ld_u16_le(pf + 6) & HR_POLLIN) != 0 { return 1; }
+    if mi != HR_NEG1 && (hr_ld_u16_le(pf + mi * 8 + 6) & HR_POLLIN) != 0 { return 2; }
+    0
+}
+fn hr_rl_allow(ar: u64, ip: u64, limit: u64) -> u64 {
+    let win = hr_now_sec(ar) / 60; let tbl = ar + HR_RL_OFF;
+    let mut slot = ((ip * 2654435761) >> 22) & (HR_RL_CAP - 1); let mut i: u64 = 0;
+    while i < 8 {
+        let e = tbl + slot * 24; let eip = sx_mem_load_u64(e); let ewin = sx_mem_load_u64(e + 8);
+        if eip == 0 || eip == ip {
+            let cnt = if eip == ip && ewin == win { sx_mem_load_u64(e + 16) } else { 0 };
+            if cnt >= limit { return 0; }
+            let _ = sx_mem_store_u64(e, if ip == 0 { 1 } else { ip });
+            let _ = sx_mem_store_u64(e + 8, win); let _ = sx_mem_store_u64(e + 16, cnt + 1); return 1;
+        }
+        slot = (slot + 1) & (HR_RL_CAP - 1); i = i + 1;
+    } 1
+}
+fn hr_hdr_get_cnt(hp: u64, hl: u64, name: &[u8], op: u64, ol: u64) -> u64 {
+    let mut pos: u64 = 0; let mut cnt: u64 = 0;
+    while pos < hl {
+        let nl = hr_find_b(hp + pos, hl - pos, 10); let ll = if nl == HR_NEG1 { hl - pos } else { nl };
+        let el = if ll > 0 && hr_ld_u8(hp + pos + ll - 1) == 13 { ll - 1 } else { ll };
+        let co = hr_find_b(hp + pos, el, 58);
+        if co != HR_NEG1 && hr_eq_ci_s(hp + pos, co, name) == 1 {
+            cnt = cnt + 1; if cnt == 1 { hr_trim(hp + pos + co + 1, el - co - 1, op, ol); }
+        }
+        pos = pos + ll + 1;
+    } cnt
+}

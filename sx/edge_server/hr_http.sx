@@ -1,0 +1,139 @@
+// hr_http.sx — Strict HTTP/1.1 router & pre-decode auth guard for caphr.
+
+fn hr_inc_m(ar: u64, off: u64) { let _ = sx_mem_store_u64(ar + off, sx_mem_load_u64(ar + off) + 1); }
+
+fn hr_send_resp(ar: u64, fd: u64, code: u64, reason: &[u8], ct: &[u8], bp: u64, bl: u64, head: u64, close_c: u64, extra: u64) -> u64 {
+    let hw = ar + HRS_SCRATCH + 4096; hw_init(hw, ar + HR_HDR_OFF, HR_HDR_CAP);
+    hw_s(hw, "HTTP/1.1 ".as_bytes()); hw_u64(hw, code); hw_b(hw, 32); hw_s(hw, reason);
+    hw_s(hw, "\r\nContent-Type: ".as_bytes()); hw_s(hw, ct);
+    hw_s(hw, "\r\nContent-Length: ".as_bytes()); hw_u64(hw, bl);
+    hw_s(hw, "\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n".as_bytes());
+    if extra == 1 { hw_s(hw, "Retry-After: 60\r\n".as_bytes()); }
+    else if extra == 2 { hw_s(hw, "Allow: GET, HEAD\r\n".as_bytes()); }
+    else if extra == 3 { hw_s(hw, "Allow: POST\r\n".as_bytes()); }
+    if close_c == 1 { hw_s(hw, "Connection: close\r\n\r\n".as_bytes()); }
+    else { hw_s(hw, "Connection: keep-alive\r\n\r\n".as_bytes()); }
+    if hr_write_all(fd, hw_ptr(hw), hw_len(hw)) == 0 { return 2; }
+    if head == 0 && bl > 0 && hr_write_all(fd, bp, bl) == 0 { return 2; }
+    if close_c == 1 { 2 } else { 1 }
+}
+
+fn hr_send_s(ar: u64, fd: u64, code: u64, reason: &[u8], ct: &[u8], body: &[u8], head: u64, close_c: u64, extra: u64) -> u64 {
+    let bp = ar + HR_BODY_OFF; let bl = hr_copy_s(bp, body);
+    hr_send_resp(ar, fd, code, reason, ct, bp, bl, head, close_c, extra)
+}
+
+fn hr_path_bad(pp: u64, pl: u64) -> u64 {
+    if pl == 0 || hr_ld_u8(pp) != 47 { return 1; }
+    let mut i: u64 = 0;
+    while i < pl {
+        let b = hr_ld_u8(pp + i);
+        if b < 32 || b == 127 || b == 92 { return 1; }
+        if b == 46 && i + 1 < pl && hr_ld_u8(pp + i + 1) == 46 { return 1; }
+        i = i + 1;
+    }
+    if hr_contains_ci_s(pp, pl, "%2e%2e".as_bytes()) == 1 { return 1; }
+    if hr_contains_ci_s(pp, pl, "%5c".as_bytes()) == 1 { return 1; }
+    if hr_contains_ci_s(pp, pl, "%00".as_bytes()) == 1 { return 1; }
+    0
+}
+
+fn hr_tok_ok(vp: u64, vl: u64) -> u64 {
+    if vl == 0 { return 0; }
+    let mut i: u64 = 0;
+    while i < vl { let b = hr_ld_u8(vp + i); if b <= 32 || b >= 127 { return 0; } i = i + 1; } 1
+}
+
+fn hr_send_metrics(ar: u64, fd: u64, head: u64, close_c: u64) -> u64 {
+    let bw = ar + HRS_SCRATCH + 4128; hw_init(bw, ar + HR_BODY_OFF, HR_BODY_CAP);
+    hw_s(bw, "caphr_edge_auth_ok_total ".as_bytes()); hw_u64(bw, sx_mem_load_u64(ar + HRS_M_AUTH_OK)); hw_b(bw, 10);
+    hw_s(bw, "caphr_edge_unauth_total ".as_bytes()); hw_u64(bw, sx_mem_load_u64(ar + HRS_M_UNAUTH)); hw_b(bw, 10);
+    hw_s(bw, "caphr_edge_rate_limited_total ".as_bytes()); hw_u64(bw, sx_mem_load_u64(ar + HRS_M_RL)); hw_b(bw, 10);
+    hw_s(bw, "caphr_edge_bad_request_total ".as_bytes()); hw_u64(bw, sx_mem_load_u64(ar + HRS_M_BAD)); hw_b(bw, 10);
+    hr_send_resp(ar, fd, 200, "OK".as_bytes(), "text/plain; version=0.0.4".as_bytes(), hw_ptr(bw), hw_len(bw), head, close_c, 0)
+}
+
+fn hr_handle_http(ar: u64, fd: u64, rx: u64, rlen: u64, is_int: u64) -> u64 {
+    let mut he = HR_NEG1; let mut i: u64 = 0;
+    while he == HR_NEG1 && i + 3 < rlen {
+        if hr_ld_u8(rx + i) == 13 && hr_ld_u8(rx + i + 1) == 10 && hr_ld_u8(rx + i + 2) == 13 && hr_ld_u8(rx + i + 3) == 10 { he = i; }
+        i = i + 1;
+    }
+    if he == HR_NEG1 {
+        if rlen >= 16384 { hr_inc_m(ar, HRS_M_BAD); return hr_send_s(ar, fd, 413, "Payload Too Large".as_bytes(), "text/plain".as_bytes(), "header too large\n".as_bytes(), 0, 1, 0); }
+        return 0;
+    }
+    let rl = hr_find_b(rx, he, 10); let rll = if rl == HR_NEG1 { he } else { rl };
+    let rle = if rll > 0 && hr_ld_u8(rx + rll - 1) == 13 { rll - 1 } else { rll };
+    let sp1 = hr_find_b(rx, rle, 32); if sp1 == HR_NEG1 { hr_inc_m(ar, HRS_M_BAD); return hr_send_s(ar, fd, 400, "Bad Request".as_bytes(), "text/plain".as_bytes(), "bad request\n".as_bytes(), 0, 1, 0); }
+    let sp2 = hr_find_b(rx + sp1 + 1, rle - sp1 - 1, 32); if sp2 == HR_NEG1 { hr_inc_m(ar, HRS_M_BAD); return hr_send_s(ar, fd, 400, "Bad Request".as_bytes(), "text/plain".as_bytes(), "bad request\n".as_bytes(), 0, 1, 0); }
+    let mp = rx; let ml = sp1; let tp = rx + sp1 + 1; let tl = sp2;
+    let vp = tp + tl + 1; let vl = rle - (sp1 + 1 + tl + 1);
+    let is_h11 = hr_eq_s(vp, vl, "HTTP/1.1".as_bytes());
+    if is_h11 == 0 && hr_eq_s(vp, vl, "HTTP/1.0".as_bytes()) == 0 { hr_inc_m(ar, HRS_M_BAD); return hr_send_s(ar, fd, 400, "Bad Request".as_bytes(), "text/plain".as_bytes(), "bad version\n".as_bytes(), 0, 1, 0); }
+    let hp = if rl == HR_NEG1 { rx + he } else { rx + rl + 1 };
+    let hl = if rl == HR_NEG1 { 0 } else { he - rl - 1 };
+    let vp_o = ar + HRS_SCRATCH + 4200; let vl_o = ar + HRS_SCRATCH + 4208; let nb = ar + HRS_SCRATCH + 4216;
+    if hr_hdr_get_cnt(hp, hl, "transfer-encoding".as_bytes(), vp_o, vl_o) > 0 { hr_inc_m(ar, HRS_M_BAD); return hr_send_s(ar, fd, 400, "Bad Request".as_bytes(), "text/plain".as_bytes(), "te rejected\n".as_bytes(), 0, 1, 0); }
+    let cl_cnt = hr_hdr_get_cnt(hp, hl, "content-length".as_bytes(), vp_o, vl_o);
+    if cl_cnt > 1 { hr_inc_m(ar, HRS_M_BAD); return hr_send_s(ar, fd, 400, "Bad Request".as_bytes(), "text/plain".as_bytes(), "dup content-length\n".as_bytes(), 0, 1, 0); }
+    let mut cl: u64 = 0;
+    if cl_cnt == 1 {
+        if hr_parse_u64(sx_mem_load_u64(vp_o), sx_mem_load_u64(vl_o), nb) == 0 { hr_inc_m(ar, HRS_M_BAD); return hr_send_s(ar, fd, 400, "Bad Request".as_bytes(), "text/plain".as_bytes(), "bad content-length\n".as_bytes(), 0, 1, 0); }
+        cl = sx_mem_load_u64(nb);
+        if cl > 65536 { hr_inc_m(ar, HRS_M_BAD); return hr_send_s(ar, fd, 413, "Payload Too Large".as_bytes(), "text/plain".as_bytes(), "body too large\n".as_bytes(), 0, 1, 0); }
+    }
+    if rlen < he + 4 + cl { return 0; }
+    let mut close_c: u64 = if is_h11 == 1 { 0 } else { 1 };
+    if hr_hdr_get_cnt(hp, hl, "connection".as_bytes(), vp_o, vl_o) > 0 {
+        if hr_eq_ci_s(sx_mem_load_u64(vp_o), sx_mem_load_u64(vl_o), "close".as_bytes()) == 1 { close_c = 1; }
+        else if hr_eq_ci_s(sx_mem_load_u64(vp_o), sx_mem_load_u64(vl_o), "keep-alive".as_bytes()) == 1 { close_c = 0; }
+    }
+    let q = hr_find_b(tp, tl, 63); let pp = tp; let pl = if q == HR_NEG1 { tl } else { q };
+    if hr_path_bad(pp, pl) == 1 { hr_inc_m(ar, HRS_M_BAD); return hr_send_s(ar, fd, 400, "Bad Request".as_bytes(), "text/plain".as_bytes(), "bad path\n".as_bytes(), 0, 1, 0); }
+    let head = hr_eq_s(mp, ml, "HEAD".as_bytes()); let is_get = hr_eq_s(mp, ml, "GET".as_bytes());
+    let is_post = hr_eq_s(mp, ml, "POST".as_bytes());
+    if hr_eq_s(pp, pl, "/healthz".as_bytes()) == 1 {
+        if is_get == 0 && head == 0 { return hr_send_s(ar, fd, 405, "Method Not Allowed".as_bytes(), "text/plain".as_bytes(), "method not allowed\n".as_bytes(), 0, close_c, 2); }
+        return hr_send_s(ar, fd, 200, "OK".as_bytes(), "text/plain".as_bytes(), "ok\n".as_bytes(), head, close_c, 0);
+    }
+    if hr_eq_s(pp, pl, "/readyz".as_bytes()) == 1 {
+        if is_get == 0 && head == 0 { return hr_send_s(ar, fd, 405, "Method Not Allowed".as_bytes(), "text/plain".as_bytes(), "method not allowed\n".as_bytes(), 0, close_c, 2); }
+        if sx_mem_load_u64(ar + HRS_READY) == 1 { return hr_send_s(ar, fd, 200, "OK".as_bytes(), "text/plain".as_bytes(), "ok\n".as_bytes(), head, close_c, 0); }
+        return hr_send_s(ar, fd, 503, "Service Unavailable".as_bytes(), "text/plain".as_bytes(), "draining\n".as_bytes(), head, close_c, 0);
+    }
+    if hr_eq_s(pp, pl, "/metrics".as_bytes()) == 1 {
+        if is_int == 1 && (is_get == 1 || head == 1) { return hr_send_metrics(ar, fd, head, close_c); }
+        return hr_send_s(ar, fd, 404, "Not Found".as_bytes(), "text/plain".as_bytes(), "not found\n".as_bytes(), head, close_c, 0);
+    }
+    let is_wh = if hr_starts_s(pp, pl, "/validate/".as_bytes()) == 1 || hr_starts_s(pp, pl, "/mutate/".as_bytes()) == 1 { 1 } else { 0 };
+    let is_rd = if hr_eq_s(pp, pl, "/v1/servers".as_bytes()) == 1 || hr_starts_s(pp, pl, "/v1/clusters/".as_bytes()) == 1 { 1 } else { 0 };
+    if is_wh == 1 || is_rd == 1 {
+        if is_wh == 1 && is_post == 0 {
+            return hr_send_s(ar, fd, 405, "Method Not Allowed".as_bytes(), "text/plain".as_bytes(), "method not allowed\n".as_bytes(), 0, close_c, 3);
+        }
+        if is_rd == 1 && is_get == 0 && head == 0 {
+            return hr_send_s(ar, fd, 405, "Method Not Allowed".as_bytes(), "text/plain".as_bytes(), "method not allowed\n".as_bytes(), 0, close_c, 2);
+        }
+        if hr_rl_allow(ar, sx_mem_load_u64(ar + HRS_PEER_IP), 60) == 0 {
+            hr_inc_m(ar, HRS_M_RL);
+            return hr_send_s(ar, fd, 429, "Too Many Requests".as_bytes(), "application/json".as_bytes(), "{\"error\":\"rate_limited\"}\n".as_bytes(), head, close_c, 1);
+        }
+        let ha = hr_hdr_get_cnt(hp, hl, "authorization".as_bytes(), vp_o, vl_o);
+        let ok_b = if ha == 1 && hr_starts_ci_s(sx_mem_load_u64(vp_o), sx_mem_load_u64(vl_o), "bearer ".as_bytes()) == 1 && hr_tok_ok(sx_mem_load_u64(vp_o) + 7, sx_mem_load_u64(vl_o) - 7) == 1 { 1 } else { 0 };
+        if ok_b == 0 {
+            hr_inc_m(ar, HRS_M_UNAUTH);
+            return hr_send_s(ar, fd, 401, "Unauthorized".as_bytes(), "application/json".as_bytes(), "{\"error\":\"unauthorized\"}\n".as_bytes(), head, close_c, 0);
+        }
+        if is_wh == 1 {
+            let hc = hr_hdr_get_cnt(hp, hl, "content-type".as_bytes(), vp_o, vl_o);
+            if hc != 1 || hr_starts_ci_s(sx_mem_load_u64(vp_o), sx_mem_load_u64(vl_o), "application/json".as_bytes()) == 0 {
+                hr_inc_m(ar, HRS_M_BAD);
+                return hr_send_s(ar, fd, 415, "Unsupported Media Type".as_bytes(), "application/json".as_bytes(), "{\"error\":\"unsupported_media_type\"}\n".as_bytes(), head, close_c, 0);
+            }
+        }
+        hr_inc_m(ar, HRS_M_AUTH_OK);
+        return hr_send_s(ar, fd, 503, "Service Unavailable".as_bytes(), "application/json".as_bytes(), "{\"error\":\"caphr_pending_craton\"}\n".as_bytes(), head, close_c, 0);
+    }
+    hr_send_s(ar, fd, 404, "Not Found".as_bytes(), "text/plain".as_bytes(), "not found\n".as_bytes(), head, close_c, 0)
+}

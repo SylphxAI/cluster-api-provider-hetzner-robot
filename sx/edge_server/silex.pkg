@@ -1,0 +1,11 @@
+name = "caphr-edge-sx"
+version = "0.1.0"
+edition = "2026"
+target = "x86_64-linux-static-nolibc"
+entry = "hr_main.sx"
+sources = ["hr_sys.sx", "hr_http.sx", "hr_main.sx"]
+external_stdlib = ["sys/linux_syscall.sx"]
+verify = "verify_caphr_edge.py"
+profile = "release"
+max_elf_bytes = 32768
+max_loc_per_file = 450
