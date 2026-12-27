@@ -1,0 +1,71 @@
+// hr_main.sx — Entry point for pure-Silex zero-Rust caphr edge server.
+
+fn hr_load_cfg(ar: u64) {
+    let vl = ar + HRS_SCRATCH + 4300; let nb = ar + HRS_SCRATCH + 4308;
+    let mut port: u64 = 8081;
+    let pp = hr_getenv(ar, "PORT".as_bytes(), vl);
+    if pp != 0 && hr_parse_u64(pp, sx_mem_load_u64(vl), nb) == 1 { let p = sx_mem_load_u64(nb); if p > 0 && p <= 65535 { port = p; } }
+    let _ = sx_mem_store_u64(ar + HRS_PORT, port);
+    let mut ip: u64 = 0;
+    let ipp = hr_getenv(ar, "INTERNAL_PORT".as_bytes(), vl);
+    if ipp != 0 && hr_parse_u64(ipp, sx_mem_load_u64(vl), nb) == 1 { let p = sx_mem_load_u64(nb); if p > 0 && p <= 65535 { ip = p; } }
+    let _ = sx_mem_store_u64(ar + HRS_INT_PORT, ip);
+}
+
+fn hr_healthcheck(ar: u64) -> u64 {
+    let port = sx_mem_load_u64(ar + HRS_PORT);
+    let fd = sys_socket(HR_AF_INET, HR_SOCK_STREAM | HR_SOCK_CLOEXEC, 0); if sys_is_err(fd) { return 1; }
+    let sa = ar + HRS_SCRATCH + 4480; hr_pack_sa(sa, 2130706433, port);
+    if sys_is_err(sx_syscall6(SYS_NR_CONNECT, fd, sa, 16, 0, 0, 0)) { let _ = sys_close(fd); return 1; }
+    let rb = ar + HRS_SCRATCH + 4520; let rn = hr_copy_s(rb, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".as_bytes());
+    if hr_write_all(fd, rb, rn) == 0 { let _ = sys_close(fd); return 1; }
+    let rx = ar + HR_REQ_OFF; let mut tot: u64 = 0; let mut done: u64 = 0;
+    while done == 0 && tot < 4096 {
+        if hr_poll_fd(ar, fd, 2000) == 0 { done = 1; }
+        else { let rc = sys_read(fd, rx + tot, 4096 - tot); if sys_is_err(rc) || rc == 0 { done = 1; } else { tot = tot + rc; } }
+    }
+    let _ = sys_close(fd); if hr_starts_s(rx, tot, "HTTP/1.1 200".as_bytes()) == 1 { 0 } else { 1 }
+}
+
+fn hr_serve_conn(ar: u64, fd: u64, is_int: u64) {
+    let rx = ar + HR_REQ_OFF; let mut keep: u64 = 1; let mut reqs: u64 = 0;
+    while keep == 1 && reqs < 128 {
+        if hr_poll_fd(ar, fd, 5000) == 0 { keep = 0; }
+        else {
+            let mut rlen: u64 = 0; let mut st: u64 = 0;
+            while st == 0 && rlen < HR_REQ_CAP {
+                let rc = sys_read(fd, rx + rlen, HR_REQ_CAP - rlen);
+                if sys_is_err(rc) || rc == 0 { st = 2; }
+                else { rlen = rlen + rc; st = hr_handle_http(ar, fd, rx, rlen, is_int); if st == 0 && hr_poll_fd(ar, fd, 2000) == 0 { st = 2; } }
+            }
+            if st == 1 { reqs = reqs + 1; } else { keep = 0; }
+        }
+    }
+    let _ = sys_close(fd);
+}
+
+fn main() -> u64 {
+    let ar = hr_arena_init(); if ar == 0 { return 71; }
+    hr_load_proc(ar); hr_load_cfg(ar);
+    if hr_has_arg(ar, "--help".as_bytes()) == 1 || hr_has_arg(ar, "-h".as_bytes()) == 1
+        || hr_has_arg(ar, "--version".as_bytes()) == 1 || hr_has_arg(ar, "-V".as_bytes()) == 1
+    {
+        let bw = ar + HRS_SCRATCH + 4640; hw_init(bw, ar + HR_BODY_OFF, 2048);
+        hw_s(bw, "caphr-edge-sx 0.1.0\nUsage: caphr-edge-sx [healthcheck]\n".as_bytes());
+        let _ = hr_write_all(1, hw_ptr(bw), hw_len(bw)); return 0;
+    }
+    if hr_has_arg(ar, "healthcheck".as_bytes()) == 1 { return hr_healthcheck(ar); }
+    let sfd = hr_setup_signals(ar);
+    let lfd = hr_tcp_listen(ar, 0, sx_mem_load_u64(ar + HRS_PORT)); if lfd == HR_NEG1 { return 71; }
+    let ip = sx_mem_load_u64(ar + HRS_INT_PORT);
+    let mfd = if ip > 0 { hr_tcp_listen(ar, 2130706433, ip) } else { HR_NEG1 };
+    let _ = sx_mem_store_u64(ar + HRS_READY, 1);
+    let mut drain: u64 = 0;
+    while drain == 0 {
+        let ev = hr_poll_2(ar, lfd, mfd, sfd, 500);
+        if ev == 3 { let _ = sx_mem_store_u64(ar + HRS_READY, 0); drain = 1; }
+        else if ev == 1 { let cfd = hr_accept(ar, lfd, ar + HRS_PEER_IP); if cfd != HR_NEG1 { hr_serve_conn(ar, cfd, 0); } }
+        else if ev == 2 { let cfd = hr_accept(ar, mfd, ar + HRS_PEER_IP); if cfd != HR_NEG1 { hr_serve_conn(ar, cfd, 1); } }
+    }
+    let _ = sys_close(lfd); if mfd != HR_NEG1 { let _ = sys_close(mfd); } if sfd != HR_NEG1 { let _ = sys_close(sfd); } 0
+}
